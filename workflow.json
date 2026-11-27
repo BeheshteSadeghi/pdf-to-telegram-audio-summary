@@ -1,0 +1,232 @@
+{
+  "name": "PDF Article → Simple Audio Summary → Telegram",
+  "nodes": [
+    {
+      "parameters": {
+        "formTitle": "Turn a PDF article into an audio summary",
+        "formDescription": "Upload one PDF and choose a language. Gemini summarizes the article and the workflow sends the audio to the configured Telegram chat.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "article",
+              "fieldType": "file",
+              "multipleFiles": false,
+              "acceptFileTypes": ".pdf",
+              "requiredField": true
+            },
+            {
+              "fieldLabel": "language",
+              "fieldType": "dropdown",
+              "fieldOptions": {
+                "values": [
+                  {
+                    "option": "فارسی"
+                  },
+                  {
+                    "option": "English"
+                  }
+                ]
+              },
+              "requiredField": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Form Trigger",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.2,
+      "position": [
+        336,
+        -112
+      ],
+      "id": "01d59a1d-a106-40e9-8d5d-03f07cc810d8"
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first();\nconst fileKey = Object.keys(item.binary ?? {})[0];\nif (!fileKey) throw new Error('Upload one PDF article.');\n\nconst pdf = await this.helpers.getBinaryDataBuffer(0, fileKey);\nif (!pdf.subarray(0, 1024).includes(Buffer.from('%PDF-'))) {\n  throw new Error('The uploaded file is not a PDF.');\n}\n\nreturn [{\n  json: {\n    pdfBase64: pdf.toString('base64'),\n    mimeType: 'application/pdf',\n    language: item.json.language || 'فارسی',\n  },\n}];"
+      },
+      "name": "PDF to Base64",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        576,
+        -112
+      ],
+      "id": "e1ba6ddb-5f66-48fe-a1a6-fd25352b83fa"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  systemInstruction: { parts: [{ text: \"You are an expert science communicator. You explain research papers in plain, simple, friendly spoken language, as if talking to a smart friend who is not an expert. Output plain text only: no markdown, no bullet points, no headings, no symbols, no emojis. Short sentences. About 300 to 400 words. Cover: what problem the paper tackles, what they did, the main results, and why it matters.\" }] },\n  contents: [{ parts: [\n    { inlineData: { mimeType: $json.mimeType, data: $json.pdfBase64 } },\n    { text: \"Summarize this article for listening. Write the summary in this language: \" + $json.language }\n  ] }],\n  generationConfig: { temperature: 0.4 }\n}) }}",
+        "options": {
+          "timeout": 180000
+        }
+      },
+      "name": "Gemini Summarize",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        816,
+        -112
+      ],
+      "id": "76bc1ed7-e301-428b-be19-8a1756ca69a9"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "a1",
+              "name": "summary",
+              "type": "string",
+              "value": "={{ (() => {\n  const parts = $json.candidates?.[0]?.content?.parts ?? [];\n  const text = parts.filter(part => !part.thought).map(part => part.text ?? '').join('').trim();\n  if (!text) throw new Error('Gemini returned no summary text.');\n  return text;\n})() }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Extract Summary",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1056,
+        -112
+      ],
+      "id": "f627752d-755d-4c71-b840-ae1431865f33"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-tts:generateContent",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  contents: [{ parts: [{ text: \"Read the following calmly and clearly, at a natural pace: \" + $json.summary }] }],\n  generationConfig: {\n    responseModalities: [\"AUDIO\"],\n    speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: \"Kore\" } } }\n  }\n}) }}",
+        "options": {
+          "timeout": 180000
+        }
+      },
+      "name": "Gemini TTS",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1296,
+        -112
+      ],
+      "id": "127d1285-af9e-4a2d-a32d-e87056cd4b50",
+      "retryOnFail": true
+    },
+    {
+      "parameters": {
+        "jsCode": "const parts = $json.candidates?.[0]?.content?.parts ?? [];\nconst audio = parts.find(part => part.inlineData?.data)?.inlineData;\nif (!audio) throw new Error('Gemini TTS returned no audio.');\nconst pcm = Buffer.from(audio.data, 'base64');\nif (pcm.length === 0 || pcm.length % 2 !== 0) {\n  throw new Error('Gemini TTS returned invalid 16-bit PCM audio.');\n}\nconst sampleRate = 24000, channels = 1, bits = 16;\nconst h = Buffer.alloc(44);\nh.write('RIFF', 0);\nh.writeUInt32LE(36 + pcm.length, 4);\nh.write('WAVE', 8);\nh.write('fmt ', 12);\nh.writeUInt32LE(16, 16);\nh.writeUInt16LE(1, 20);\nh.writeUInt16LE(channels, 22);\nh.writeUInt32LE(sampleRate, 24);\nh.writeUInt32LE(sampleRate * channels * bits / 8, 28);\nh.writeUInt16LE(channels * bits / 8, 32);\nh.writeUInt16LE(bits, 34);\nh.write('data', 36);\nh.writeUInt32LE(pcm.length, 40);\nconst wav = Buffer.concat([h, pcm]);\nconst binary = await this.helpers.prepareBinaryData(wav, 'summary.wav', 'audio/wav');\nreturn [{ json: {}, binary: { data: binary } }];"
+      },
+      "name": "PCM to WAV",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1536,
+        -112
+      ],
+      "id": "ee5ca12b-27a7-410f-b606-ee16847cfea5"
+    },
+    {
+      "parameters": {
+        "operation": "sendDocument",
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "binaryData": true,
+        "additionalFields": {
+          "caption": "PDF article audio summary"
+        },
+        "binaryPropertyName": "data"
+      },
+      "name": "Send to Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1776,
+        -112
+      ],
+      "id": "d10359af-c044-4e5e-841e-889e40774235"
+    }
+  ],
+  "connections": {
+    "Form Trigger": {
+      "main": [
+        [
+          {
+            "node": "PDF to Base64",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PDF to Base64": {
+      "main": [
+        [
+          {
+            "node": "Gemini Summarize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini Summarize": {
+      "main": [
+        [
+          {
+            "node": "Extract Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Summary": {
+      "main": [
+        [
+          {
+            "node": "Gemini TTS",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini TTS": {
+      "main": [
+        [
+          {
+            "node": "PCM to WAV",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PCM to WAV": {
+      "main": [
+        [
+          {
+            "node": "Send to Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "active": false
+}
